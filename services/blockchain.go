@@ -59,6 +59,33 @@ func LatestBlockHash() (common.Hash, error) {
 	return header.Hash(), nil
 }
 
+func BlockHashFromLatest(number int64) (common.Hash, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), startupTimeout)
+	defer cancel()
+
+	client, err := dialRPC()
+	if err != nil {
+		return common.Hash{}, err
+	}
+	defer client.Close()
+
+	latest, err := client.HeaderByNumber(ctx, nil)
+	if err != nil {
+		return common.Hash{}, err
+	}
+
+	target := new(big.Int).Sub(latest.Number, big.NewInt(number))
+	if target.Sign() < 0 {
+		target.SetInt64(0)
+	}
+
+	header, err := client.HeaderByNumber(ctx, target)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	return header.Hash(), nil
+}
+
 func NewBlockchain() (*Blockchain, error) {
 	client, err := dialRPC()
 	if err != nil {
@@ -95,13 +122,13 @@ func (b *Blockchain) checkForConfirmations() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if len(b.blockCache) > 0 && b.blockCache[len(b.blockCache)-1] == latest.Hash() {
+	if len(b.blockCache) > 0 && b.blockCache[0] == latest.Hash() {
 		return
 	}
 
-	b.blockCache = append(b.blockCache, latest.Hash())
+	b.blockCache = append([]common.Hash{latest.Hash()}, b.blockCache...)
 	if len(b.blockCache) > blockCacheSize {
-		b.blockCache = b.blockCache[1:]
+		b.blockCache = b.blockCache[:blockCacheSize]
 	}
 }
 
@@ -126,10 +153,6 @@ func (b *Blockchain) initializeBlockCache(ctx context.Context) error {
 			return err
 		}
 		cache = append(cache, header.Hash())
-	}
-
-	for i, j := 0, len(cache)-1; i < j; i, j = i+1, j-1 {
-		cache[i], cache[j] = cache[j], cache[i]
 	}
 	b.mu.Lock()
 	b.blockCache = cache
