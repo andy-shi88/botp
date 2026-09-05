@@ -95,7 +95,7 @@ func NewBlockchain() (*Blockchain, error) {
 	b := &Blockchain{client: client}
 	ctx, cancel := context.WithTimeout(context.Background(), startupTimeout)
 	defer cancel()
-	if err := b.initializeBlockCache(ctx); err != nil {
+	if err := b.refreshBlockCache(ctx); err != nil {
 		return nil, err
 	}
 	return b, nil
@@ -119,16 +119,15 @@ func (b *Blockchain) checkForConfirmations() {
 		return
 	}
 
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if len(b.blockCache) > 0 && b.blockCache[0] == latest.Hash() {
+	b.mu.RLock()
+	unchanged := len(b.blockCache) > 0 && b.blockCache[0] == latest.Hash()
+	b.mu.RUnlock()
+	if unchanged {
 		return
 	}
 
-	b.blockCache = append([]common.Hash{latest.Hash()}, b.blockCache...)
-	if len(b.blockCache) > blockCacheSize {
-		b.blockCache = b.blockCache[:blockCacheSize]
+	if err := b.refreshBlockCache(ctx); err != nil {
+		log.Printf("failed to refresh block cache: %v", err)
 	}
 }
 
@@ -140,7 +139,7 @@ func (b *Blockchain) getLatestBlock(ctx context.Context) (*types.Header, error) 
 	return header, nil
 }
 
-func (b *Blockchain) initializeBlockCache(ctx context.Context) error {
+func (b *Blockchain) refreshBlockCache(ctx context.Context) error {
 	latest, err := b.getLatestBlock(ctx)
 	if err != nil {
 		return err
