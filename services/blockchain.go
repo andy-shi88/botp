@@ -1,21 +1,60 @@
 package services
 
 import (
+	"context"
+	"crypto/sha512"
+	"encoding/hex"
 	"encoding/json"
 	"log"
+	"math/big"
 	"net/http"
+	"os"
+	"strings"
+	"sync"
 	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/ethclient"
+)
+
+const (
+	blockCacheSize = 7
+	defaultRPCURL  = "https://ethereum-rpc.publicnode.com"
+	rpcEnvVar      = "ETH_RPC_URL"
+	startupTimeout = 10 * time.Second
+	secretValue    = "supersecret"
 )
 
 type Blockchain struct {
+	client *ethclient.Client
+
+	mu         sync.RWMutex
+	blockCache []common.Hash
 }
 
-func NewBlockchain() *Blockchain {
-	return &Blockchain{}
+func NewBlockchain() (*Blockchain, error) {
+	rpcURL := os.Getenv(rpcEnvVar)
+	if rpcURL == "" {
+		rpcURL = defaultRPCURL
+	}
+
+	client, err := ethclient.Dial(rpcURL)
+	if err != nil {
+		return nil, err
+	}
+
+	b := &Blockchain{client: client}
+	ctx, cancel := context.WithTimeout(context.Background(), startupTimeout)
+	defer cancel()
+	if err := b.initializeBlockCache(ctx); err != nil {
+		return nil, err
+	}
+	return b, nil
 }
 
 func (b *Blockchain) StartCron() {
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for range ticker.C {
 		b.checkForConfirmations()
@@ -23,12 +62,75 @@ func (b *Blockchain) StartCron() {
 }
 
 func (b *Blockchain) checkForConfirmations() {
-	// TODO: fill in logic later
-	log.Println("cron tick every 30 seconds")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	latest, err := b.getLatestBlock(ctx)
+	if err != nil {
+		log.Printf("failed to fetch latest block: %v", err)
+		return
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if len(b.blockCache) > 0 && b.blockCache[len(b.blockCache)-1] == latest.Hash() {
+		return
+	}
+
+	b.blockCache = append(b.blockCache, latest.Hash())
+	if len(b.blockCache) > blockCacheSize {
+		b.blockCache = b.blockCache[1:]
+	}
+}
+
+func (b *Blockchain) getLatestBlock(ctx context.Context) (*types.Header, error) {
+	header, err := b.client.HeaderByNumber(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	return header, nil
+}
+
+func (b *Blockchain) initializeBlockCache(ctx context.Context) error {
+	latest, err := b.getLatestBlock(ctx)
+	if err != nil {
+		return err
+	}
+
+	cache := make([]common.Hash, 0, blockCacheSize)
+	for i := latest.Number.Int64(); i >= 0 && len(cache) < blockCacheSize; i-- {
+		header, err := b.client.HeaderByNumber(ctx, big.NewInt(i))
+		if err != nil {
+			return err
+		}
+		cache = append(cache, header.Hash())
+	}
+
+	for i, j := 0, len(cache)-1; i < j; i, j = i+1, j-1 {
+		cache[i], cache[j] = cache[j], cache[i]
+	}
+	b.mu.Lock()
+	b.blockCache = cache
+	b.mu.Unlock()
+	return nil
 }
 
 type verifyRequest struct {
 	Hash string `json:"hash"`
+}
+
+func (b *Blockchain) GetBlocks(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	b.mu.RLock()
+	cache := b.blockCache
+	b.mu.RUnlock()
+	json.NewEncoder(w).Encode(map[string]any{"blocks": cache})
 }
 
 func (b *Blockchain) Verify(w http.ResponseWriter, r *http.Request) {
@@ -46,6 +148,22 @@ func (b *Blockchain) Verify(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "hash is required", http.StatusBadRequest)
 		return
 	}
+
+	b.mu.RLock()
+	valid := false
+	for _, blockHash := range b.blockCache {
+		if strings.EqualFold(req.Hash, HashBlock(blockHash, secretValue)) {
+			valid = true
+			break
+		}
+	}
+	b.mu.RUnlock()
+
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"hash": req.Hash, "valid": true})
+	json.NewEncoder(w).Encode(map[string]any{"hash": req.Hash, "valid": valid})
+}
+
+func HashBlock(blockHash common.Hash, secret string) string {
+	sum := sha512.Sum512(append(blockHash.Bytes(), []byte(secret)...))
+	return hex.EncodeToString(sum[:])
 }
