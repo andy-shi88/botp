@@ -2,7 +2,7 @@
 
 Command to generate hash
 
-`go run ./cmd/generateHash -secret "supersecret" -blockHash "0xblock-hash-here"`
+`go run ./cmd/generateHash -secret "supersecret"`
 
 Available Endpoints
 

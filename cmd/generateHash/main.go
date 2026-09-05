@@ -5,20 +5,23 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/ethereum/go-ethereum/common"
-
 	"andy-shi88/botp/services"
 )
 
 func main() {
 	secret := flag.String("secret", "", "secret value used when hashing")
-	blockHash := flag.String("blockHash", "", "ethereum block hash (hex, with or without 0x prefix)")
 	flag.Parse()
 
-	if *secret == "" || *blockHash == "" {
-		fmt.Fprintln(os.Stderr, "usage: generateHash -secret <secret> -blockHash <0x...>")
+	if *secret == "" {
+		fmt.Fprintln(os.Stderr, "usage: generateHash -secret <secret>")
 		os.Exit(1)
 	}
 
-	fmt.Println(services.HashBlock(common.HexToHash(*blockHash), *secret))
+	blockHash, err := services.LatestBlockHash()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "failed to fetch latest block hash:", err)
+		os.Exit(1)
+	}
+
+	fmt.Println(services.HashBlock(blockHash, *secret))
 }

@@ -33,13 +33,34 @@ type Blockchain struct {
 	blockCache []common.Hash
 }
 
-func NewBlockchain() (*Blockchain, error) {
+func dialRPC() (*ethclient.Client, error) {
 	rpcURL := os.Getenv(rpcEnvVar)
 	if rpcURL == "" {
 		rpcURL = defaultRPCURL
 	}
 
-	client, err := ethclient.Dial(rpcURL)
+	return ethclient.Dial(rpcURL)
+}
+
+func LatestBlockHash() (common.Hash, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), startupTimeout)
+	defer cancel()
+
+	client, err := dialRPC()
+	if err != nil {
+		return common.Hash{}, err
+	}
+	defer client.Close()
+
+	header, err := client.HeaderByNumber(ctx, nil)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	return header.Hash(), nil
+}
+
+func NewBlockchain() (*Blockchain, error) {
+	client, err := dialRPC()
 	if err != nil {
 		return nil, err
 	}
