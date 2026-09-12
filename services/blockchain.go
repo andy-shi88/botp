@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
@@ -9,7 +10,6 @@ import (
 	"math/big"
 	"net/http"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -194,10 +194,12 @@ func (b *Blockchain) Verify(w http.ResponseWriter, r *http.Request) {
 
 	b.mu.RLock()
 	valid := false
-	for _, blockHash := range b.blockCache {
-		if strings.EqualFold(req.Hash, HashBlock(blockHash, secretValue)) {
-			valid = true
-			break
+	if provided, err := hex.DecodeString(req.Hash); err == nil {
+		for _, blockHash := range b.blockCache {
+			if hmac.Equal(provided, blockMAC(blockHash, secretValue)) {
+				valid = true
+				break
+			}
 		}
 	}
 	b.mu.RUnlock()
@@ -206,7 +208,12 @@ func (b *Blockchain) Verify(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]any{"hash": req.Hash, "valid": valid})
 }
 
+func blockMAC(blockHash common.Hash, secret string) []byte {
+	mac := hmac.New(sha512.New, []byte(secret))
+	mac.Write(blockHash.Bytes())
+	return mac.Sum(nil)
+}
+
 func HashBlock(blockHash common.Hash, secret string) string {
-	sum := sha512.Sum512(append(blockHash.Bytes(), []byte(secret)...))
-	return hex.EncodeToString(sum[:])
+	return hex.EncodeToString(blockMAC(blockHash, secret))
 }
