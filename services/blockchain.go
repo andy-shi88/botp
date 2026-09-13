@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha512"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log"
 	"math/big"
 	"net/http"
@@ -160,7 +162,7 @@ func (b *Blockchain) refreshBlockCache(ctx context.Context) error {
 }
 
 type verifyRequest struct {
-	Hash string `json:"hash"`
+	OTP string `json:"otp"`
 }
 
 func (b *Blockchain) GetBlocks(w http.ResponseWriter, r *http.Request) {
@@ -187,25 +189,23 @@ func (b *Blockchain) Verify(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
-	if req.Hash == "" {
-		http.Error(w, "hash is required", http.StatusBadRequest)
+	if req.OTP == "" {
+		http.Error(w, "otp is required", http.StatusBadRequest)
 		return
 	}
 
 	b.mu.RLock()
 	valid := false
-	if provided, err := hex.DecodeString(req.Hash); err == nil {
-		for _, blockHash := range b.blockCache {
-			if hmac.Equal(provided, blockMAC(blockHash, secretValue)) {
-				valid = true
-				break
-			}
+	for _, blockHash := range b.blockCache {
+		if subtle.ConstantTimeCompare([]byte(req.OTP), []byte(HashToTOTP(blockHash, secretValue))) == 1 {
+			valid = true
+			break
 		}
 	}
 	b.mu.RUnlock()
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"hash": req.Hash, "valid": valid})
+	json.NewEncoder(w).Encode(map[string]any{"otp": req.OTP, "valid": valid})
 }
 
 func blockMAC(blockHash common.Hash, secret string) []byte {
@@ -216,4 +216,17 @@ func blockMAC(blockHash common.Hash, secret string) []byte {
 
 func HashBlock(blockHash common.Hash, secret string) string {
 	return hex.EncodeToString(blockMAC(blockHash, secret))
+}
+
+func TOTPCode(mac []byte) string {
+	offset := mac[len(mac)-1] & 0x0f
+	binary := int(mac[offset]&0x7f)<<24 |
+		int(mac[offset+1]&0xff)<<16 |
+		int(mac[offset+2]&0xff)<<8 |
+		int(mac[offset+3]&0xff)
+	return fmt.Sprintf("%06d", binary%1_000_000)
+}
+
+func HashToTOTP(blockHash common.Hash, secret string) string {
+	return TOTPCode(blockMAC(blockHash, secret))
 }

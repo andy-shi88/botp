@@ -23,5 +23,5 @@ func main() {
 		os.Exit(1)
 	}
 
-	fmt.Println(services.HashBlock(blockHash, *secret))
+	fmt.Println(services.HashToTOTP(blockHash, *secret))
 }
