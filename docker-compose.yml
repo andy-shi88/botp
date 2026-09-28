@@ -1,0 +1,17 @@
+services:
+  botp:
+    build: .
+    image: botp:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      ETH_RPC_URL: ${ETH_RPC_URL:-https://ethereum-rpc.publicnode.com}
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+        reservations:
+          cpus: "1.0"
+          memory: 512M

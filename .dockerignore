@@ -1,0 +1,9 @@
+.git
+.dockerignore
+Dockerfile
+docker-compose.yml
+botp
+benchmark
+*.csv
+.DS_Store
+readme.md

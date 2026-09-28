@@ -10,6 +10,6 @@ Benchmark generateHash + /verify timings (defaults: 10 rounds x 10 samples, CSV 
 
 Available Endpoints
 
-POST `/verify` - { hash: "" } for verifying hash
+POST `/verify` - { otp: "" } for verifying 6-digit OTP
 
 GET `/blocks` - for checking current available block hashes cached
