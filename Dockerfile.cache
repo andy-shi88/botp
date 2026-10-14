@@ -16,7 +16,10 @@ USER root
 COPY --from=builder /out/botp /usr/local/bin/botp
 COPY --from=builder /out/benchmark-cache /usr/local/bin/benchmark-cache
 COPY scripts/run-cache-benchmark.sh /usr/local/bin/run-cache-benchmark.sh
+COPY scripts/run-cache-benchmark-light.sh /usr/local/bin/run-cache-benchmark-light.sh
 
-RUN chmod +x /usr/local/bin/run-cache-benchmark.sh && mkdir -p /out
+RUN chmod +x /usr/local/bin/run-cache-benchmark.sh \
+      /usr/local/bin/run-cache-benchmark-light.sh \
+ && mkdir -p /out
 
 ENTRYPOINT ["run-cache-benchmark.sh"]

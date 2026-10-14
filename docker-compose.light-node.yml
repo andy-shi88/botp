@@ -1,0 +1,67 @@
+# Local Ethereum light node (Helios) wired to the auth server.
+#
+#   docker compose -f docker-compose.light-node.yml up -d --build
+#
+# The light node exposes a verified JSON-RPC endpoint on the compose network and
+# the auth server is pointed at it via ETH_RPC_URL, so it caches the latest
+# block hashes from the light node instead of a public RPC.
+#
+# Quick check once both are up:
+#   curl -s localhost:8080/blocks | jq
+#   curl -s -X POST localhost:8080/cache  | jq
+
+services:
+  light-node:
+    build:
+      context: .
+      dockerfile: Dockerfile.light-node
+    image: botp-light-node:latest
+    restart: unless-stopped
+    environment:
+      NETWORK: ${NETWORK:-sepolia}
+      # Must serve eth_getProof for recent blocks; publicnode only serves the head.
+      EXECUTION_RPC: ${EXECUTION_RPC:-https://sepolia.gateway.tenderly.co}
+      # Must serve the beacon light-client API including /light_client/bootstrap.
+      CONSENSUS_RPC: ${CONSENSUS_RPC:-http://unstable.sepolia.beacon-api.nimbus.team}
+      RPC_BIND: 0.0.0.0
+      RPC_PORT: "8545"
+      # Leave empty to auto-resolve a fresh finalized checkpoint from CONSENSUS_RPC.
+      CHECKPOINT: ${CHECKPOINT:-}
+      LOAD_EXTERNAL_FALLBACK: ${LOAD_EXTERNAL_FALLBACK:-0}
+    volumes:
+      # Caches the weak-subjectivity checkpoint so restarts resync instantly.
+      - light-node-data:/data
+    ports:
+      - "${RPC_PORT:-8545}:8545"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+        reservations:
+          cpus: "0.25"
+          memory: 128M
+
+  botp:
+    build: .
+    image: botp:latest
+    restart: unless-stopped
+    depends_on:
+      # Wait for the light node to answer eth_blockNumber before starting.
+      light-node:
+        condition: service_healthy
+    ports:
+      - "${SERVER_PORT:-8080}:8080"
+    environment:
+      ETH_RPC_URL: http://light-node:8545
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+        reservations:
+          cpus: "1.0"
+          memory: 512M
+
+volumes:
+  light-node-data:

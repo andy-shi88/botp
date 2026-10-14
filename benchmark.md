@@ -21,5 +21,7 @@ record the cpu and memory usage for each repetition.
 - Authentication Server Block Caching
 
 we will measure the time taken for the authentication server to cache the block hash from the blockchain node.
-We will run the anvil node in the background and wait until at least 7 blocks are generated before we start the benchmark.
-We will record the time taken to cache the block hash for each repetition and output the results in CSV format with columns: repetition, time taken (ms), cpu usage, memory usage.
+we will run a light node (Helios) in the background and wait until at least 7 blocks are generated before we start the benchmark.
+we will do 10 repetitions of 110 iterations each; within a repetition we discard the first 10 iterations as warmup and measure the rest, then sleep 30 seconds before the next repetition (the light node cannot be mined, so the chain advances on its own).
+before measuring we wait until the light node has settled (it must observe enough recent heads before it can answer blocks from memory; this takes about 90 seconds), so the measurement reflects the steady state rather than the light node's cold start.
+Output the raw per-iteration results in cache_benchmark.csv (columns: iteration, time taken (ms)) and the summarized results in cache_benchmark_summary.csv (columns: repetition, median (ms), refreshes per minute, cpu (%), server memory (MB), plus an overall row).

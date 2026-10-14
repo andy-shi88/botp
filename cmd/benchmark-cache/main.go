@@ -182,24 +182,162 @@ func refreshCache(client *http.Client, url string) (cacheResult, error) {
 	return result, nil
 }
 
+// refreshesPerMinute converts the median cache-refresh latency (ms) into a
+// sequential throughput expressed as full cache refreshes per minute.
+func refreshesPerMinute(medianMs float64) float64 {
+	if medianMs <= 0 {
+		return 0
+	}
+	return 60000.0 / medianMs
+}
+
+// repStats holds the per-repetition aggregate reported in the summary CSV.
+type repStats struct {
+	median float64
+	cpuPct float64
+	memMB  float64
+}
+
+// writeSummaryCSV writes one row per repetition plus an overall row, mirroring
+// the OTP and verify benchmark summaries.
+func writeSummaryCSV(path string, stats []repStats, overallMedian float64) error {
+	file, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	w := csv.NewWriter(file)
+	defer w.Flush()
+
+	if err := w.Write([]string{"repetition", "median (ms)", "refreshes per minute", "cpu (%)", "server memory (MB)"}); err != nil {
+		return err
+	}
+	for i, s := range stats {
+		if err := w.Write([]string{
+			fmt.Sprintf("%d", i+1),
+			fmt.Sprintf("%.3f", s.median),
+			fmt.Sprintf("%.2f", refreshesPerMinute(s.median)),
+			fmt.Sprintf("%.2f", s.cpuPct),
+			fmt.Sprintf("%.2f", s.memMB),
+		}); err != nil {
+			return err
+		}
+	}
+	if err := w.Write([]string{
+		"overall",
+		fmt.Sprintf("%.3f", overallMedian),
+		fmt.Sprintf("%.2f", refreshesPerMinute(overallMedian)),
+		"",
+		"",
+	}); err != nil {
+		return err
+	}
+	return w.Error()
+}
+
+// settleWarm polls the cache endpoint until refreshes stop paying the node's
+// cold-start cost. A light node answers recently synced blocks from its
+// in-memory block cache but must prove older ones (EIP-2935 + an execution-RPC
+// eth_getProof) until it has observed enough heads, which costs seconds per
+// refresh. Nothing the client can do speeds that up — the node caches blocks as
+// wall-clock time passes and new heads arrive — so this waits it out before
+// measuring, the way the other benchmarks' warmup discards cold samples.
+// settleWarm waits until two consecutive refreshes are fast, i.e. the node is
+// answering from its in-memory block cache instead of proving every older block.
+// It is cheap and quiet when the node is already warm, so it can be called
+// before each repetition to absorb mid-run cache resets.
+func settleWarm(client *http.Client, url string) {
+	deadline := time.Now().Add(warmTimeout)
+	consecutive := 0
+	waiting := false
+	for time.Now().Before(deadline) {
+		result, err := refreshCache(client, url)
+		if err != nil {
+			consecutive = 0
+			time.Sleep(warmPollInterval)
+			continue
+		}
+		if result.ElapsedMs <= warmThresholdMs {
+			consecutive++
+			if consecutive >= warmConsecutive {
+				if waiting {
+					fmt.Printf("node warmed up (%.3f ms)\n", result.ElapsedMs)
+				}
+				return
+			}
+		} else {
+			consecutive = 0
+			if waiting {
+				fmt.Printf("  still cold: %.3f ms\n", result.ElapsedMs)
+			} else {
+				fmt.Printf("waiting for the node to settle (cold refresh %.3f ms)...\n", result.ElapsedMs)
+				waiting = true
+			}
+		}
+		time.Sleep(warmPollInterval)
+	}
+	fmt.Println("node still cold after warmup timeout, measuring anyway")
+}
+
+// A refresh can transiently fail if the light node restarts or the underlying
+// consensus/execution endpoints blip. Retrying keeps one such blip from
+// aborting a long run, mirroring how the OTP benchmark fails over between nodes.
+const (
+	refreshAttempts   = 5
+	refreshRetryDelay = 3 * time.Second
+
+	// settleWarm thresholds: the cold path costs seconds, the warm path a few
+	// milliseconds, so anything under a quarter second is comfortably warm.
+	warmThresholdMs  = 250
+	warmConsecutive  = 2
+	warmTimeout      = 3 * time.Minute
+	warmPollInterval = 2 * time.Second
+)
+
+// refreshCacheRetry wraps refreshCache with retries. Retries only happen on
+// error, so successful measurements are unaffected.
+func refreshCacheRetry(client *http.Client, url, label string) (cacheResult, error) {
+	var lastErr error
+	for attempt := 1; attempt <= refreshAttempts; attempt++ {
+		result, err := refreshCache(client, url)
+		if err == nil {
+			return result, nil
+		}
+		lastErr = err
+		if attempt < refreshAttempts {
+			fmt.Fprintf(os.Stderr, "%s: refresh failed (attempt %d/%d): %v; retrying in %s\n",
+				label, attempt, refreshAttempts, err, refreshRetryDelay)
+			time.Sleep(refreshRetryDelay)
+		}
+	}
+	return cacheResult{}, lastErr
+}
+
 func main() {
 	url := flag.String("url", "http://127.0.0.1:8080/cache", "cache refresh endpoint URL")
 	blocksURL := flag.String("blocks-url", "http://127.0.0.1:8080/blocks", "blocks endpoint URL")
 	rpcURL := flag.String("rpc-url", "http://127.0.0.1:8545", "node RPC URL used to mine a block before each repetition")
 	mine := flag.Bool("mine", true, "mine a block before each measured refresh (anvil)")
 	repetitions := flag.Int("repetitions", 10, "number of repetitions")
-	warmup := flag.Int("warmup", 3, "leading refreshes discarded as warmup")
+	iterations := flag.Int("iterations", 110, "total iterations per repetition (including warmup)")
+	warmup := flag.Int("warmup", 10, "leading iterations per repetition discarded as warmup")
 	serverPID := flag.Int("server-pid", 0, "PID of the server process to measure cpu/memory (0 = this process)")
 	minBlocks := flag.Int("min-blocks", 7, "minimum cached blocks required before starting")
 	waitTimeout := flag.Duration("wait-timeout", 60*time.Second, "how long to wait for the server to cache blocks")
-	cooldown := flag.Duration("cooldown", 5*time.Second, "sleep between repetitions")
+	cooldown := flag.Duration("cooldown", 30*time.Second, "sleep between repetitions")
 	out := flag.String("out", "cache_benchmark.csv", "output CSV path")
 	flag.Parse()
 
-	if *repetitions <= 0 || *warmup < 0 {
-		fmt.Fprintln(os.Stderr, "repetitions must be > 0, warmup >= 0")
+	if *repetitions <= 0 || *iterations <= 0 || *warmup < 0 {
+		fmt.Fprintln(os.Stderr, "repetitions and iterations must be > 0, warmup >= 0")
 		os.Exit(1)
 	}
+	if *warmup >= *iterations {
+		fmt.Fprintln(os.Stderr, "warmup must be less than iterations")
+		os.Exit(1)
+	}
+	measured := *iterations - *warmup
 
 	client := &http.Client{Timeout: 30 * time.Second}
 
@@ -216,17 +354,6 @@ func main() {
 		pid = os.Getpid()
 	}
 
-	// Warm up the RPC connection and the server's cache path before measuring.
-	for i := 0; i < *warmup; i++ {
-		if *mine {
-			_ = mineBlock(*rpcURL)
-		}
-		if _, err := refreshCache(client, *url); err != nil {
-			fmt.Fprintf(os.Stderr, "warmup %d: %v\n", i+1, err)
-			os.Exit(1)
-		}
-	}
-
 	file, err := os.Create(*out)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to create output: %v\n", err)
@@ -234,29 +361,52 @@ func main() {
 	}
 	defer file.Close()
 
+	// Raw per-iteration results. Per-repetition medians and resources go to the
+	// summary CSV, mirroring the OTP and verify benchmarks.
 	w := csv.NewWriter(file)
 	defer w.Flush()
-	if err := w.Write([]string{"repetition", "time taken (ms)", "cpu usage (%)", "memory usage (MB)"}); err != nil {
+	if err := w.Write([]string{"iteration", "time taken (ms)"}); err != nil {
 		fmt.Fprintf(os.Stderr, "failed to write header: %v\n", err)
 		os.Exit(1)
 	}
 
-	times := make([]float64, 0, *repetitions)
+	var overall []float64
+	stats := make([]repStats, 0, *repetitions)
 
 	for rep := 1; rep <= *repetitions; rep++ {
-		if *mine {
-			_ = mineBlock(*rpcURL)
-		}
+		// The node is re-checked every repetition: it can drop back to the cold
+		// path mid-run (e.g. it wipes its block cache after a missed head).
+		settleWarm(client, *url)
 
 		cpuBefore, cpuBeforeErr := readCPUSeconds(pid)
 		wallStart := time.Now()
 
-		result, err := refreshCache(client, *url)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "rep %d: %v\n", rep, err)
-			os.Exit(1)
+		times := make([]float64, 0, measured)
+
+		for i := 1; i <= *iterations; i++ {
+			if *mine {
+				_ = mineBlock(*rpcURL)
+			}
+
+			result, err := refreshCacheRetry(client, *url, fmt.Sprintf("rep %d iter %d", rep, i))
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "rep %d iter %d: %v\n", rep, i, err)
+				os.Exit(1)
+			}
+
+			if i <= *warmup {
+				continue
+			}
+
+			times = append(times, result.ElapsedMs)
+			overall = append(overall, result.ElapsedMs)
+			if err := w.Write([]string{strconv.Itoa(i), fmt.Sprintf("%.3f", result.ElapsedMs)}); err != nil {
+				fmt.Fprintf(os.Stderr, "failed to write row: %v\n", err)
+				os.Exit(1)
+			}
 		}
 
+		memMB := float64(processRSSBytes(pid)) / (1024 * 1024)
 		wall := time.Since(wallStart).Seconds()
 		cpuPct := 0.0
 		if cpuBeforeErr == nil {
@@ -267,21 +417,12 @@ func main() {
 				}
 			}
 		}
-		memMB := float64(processRSSBytes(pid)) / (1024 * 1024)
 
-		times = append(times, result.ElapsedMs)
-		if err := w.Write([]string{
-			strconv.Itoa(rep),
-			fmt.Sprintf("%.3f", result.ElapsedMs),
-			fmt.Sprintf("%.2f", cpuPct),
-			fmt.Sprintf("%.2f", memMB),
-		}); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to write row: %v\n", err)
-			os.Exit(1)
-		}
+		m := medianMs(times)
+		stats = append(stats, repStats{median: m, cpuPct: cpuPct, memMB: memMB})
 
-		fmt.Printf("repetition %2d/%d: cached %d blocks in %.3f ms, cpu %.2f%%, mem %.2f MB\n",
-			rep, *repetitions, result.Blocks, result.ElapsedMs, cpuPct, memMB)
+		fmt.Printf("repetition %2d/%d: median %.3f ms (%.2f refreshes/min), cpu %.2f%%, server mem %.2f MB [iterations %d-%d]\n",
+			rep, *repetitions, m, refreshesPerMinute(m), cpuPct, memMB, *warmup+1, *iterations)
 
 		if rep < *repetitions && *cooldown > 0 {
 			fmt.Printf("cooldown %s...\n", *cooldown)
@@ -295,6 +436,15 @@ func main() {
 		os.Exit(1)
 	}
 
-	fmt.Printf("overall median: %.3f ms over %d repetitions\n", medianMs(times), len(times))
+	om := medianMs(overall)
+	fmt.Printf("overall median: %.3f ms over %d samples\n", om, len(overall))
+
+	summaryPath := strings.TrimSuffix(*out, ".csv") + "_summary.csv"
+	if err := writeSummaryCSV(summaryPath, stats, om); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to write summary: %v\n", err)
+		os.Exit(1)
+	}
+
 	fmt.Printf("wrote %s\n", *out)
+	fmt.Printf("wrote %s\n", summaryPath)
 }

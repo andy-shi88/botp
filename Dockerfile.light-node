@@ -1,0 +1,67 @@
+# Local Ethereum light node (Helios) exposing a verified JSON-RPC endpoint that
+# the auth server can use as ETH_RPC_URL.
+#
+# Geth dropped its light client (LES) in v1.14, so Helios is used instead: it
+# verifies data against the consensus light-client protocol and serves the
+# subset of the Execution JSON-RPC API the auth server needs (eth_blockNumber,
+# eth_getBlockByNumber, ...).
+#
+# Build:  docker build -f Dockerfile.light-node -t botp-light-node:latest .
+# Run:    docker run --rm -p 8545:8545 botp-light-node:latest
+
+# trixie (glibc >= 2.39) is required: the Helios release binaries are built
+# against a newer glibc than bookworm ships.
+FROM debian:trixie-slim AS fetch
+
+ARG HELIOS_VERSION=0.12.0
+ARG TARGETARCH
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+# Helios ships prebuilt linux tarballs (helios_linux_<arch>.tar.gz) containing a
+# single `helios` binary. Building from source is avoided on purpose.
+RUN case "$TARGETARCH" in \
+      amd64) ARCH=amd64 ;; \
+      arm64) ARCH=arm64 ;; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL -o /tmp/helios.tar.gz \
+      "https://github.com/a16z/helios/releases/download/${HELIOS_VERSION}/helios_linux_${ARCH}.tar.gz" \
+ && tar -xzf /tmp/helios.tar.gz -C /usr/local/bin helios \
+ && chmod +x /usr/local/bin/helios \
+ && rm -f /tmp/helios.tar.gz \
+ && helios --version
+
+
+FROM debian:trixie-slim
+
+# curl is kept in the final image so the container healthcheck can probe the
+# JSON-RPC endpoint.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --create-home --uid 10001 helios \
+ && install -d -o helios -g helios /data
+
+COPY --from=fetch /usr/local/bin/helios /usr/local/bin/helios
+COPY scripts/light-node-entrypoint.sh /usr/local/bin/light-node-entrypoint.sh
+RUN chmod +x /usr/local/bin/light-node-entrypoint.sh
+
+USER helios
+WORKDIR /data
+
+# Helios binds to loopback by default; the entrypoint defaults it to 0.0.0.0 so
+# the auth server (in another container/on the host) can reach it.
+EXPOSE 8545
+
+# The light node only counts as healthy once it answers eth_blockNumber.
+HEALTHCHECK --interval=10s --timeout=5s --start-period=45s --retries=30 \
+  CMD curl -sf -X POST -H 'content-type: application/json' \
+      -d '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' \
+      http://127.0.0.1:8545 | grep -q '"result"' || exit 1
+
+# All configuration is env-driven (see scripts/light-node-entrypoint.sh) so the
+# same image works from `docker run`, compose, and the helper script.
+ENTRYPOINT ["/usr/local/bin/light-node-entrypoint.sh"]
