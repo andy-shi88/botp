@@ -88,6 +88,27 @@ func BlockHashFromLatest(number int64) (common.Hash, error) {
 	return header.Hash(), nil
 }
 
+func BlockHashFromLatestWithClient(client *ethclient.Client, number int64) (common.Hash, int64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), startupTimeout)
+	defer cancel()
+
+	latest, err := client.HeaderByNumber(ctx, nil)
+	if err != nil {
+		return common.Hash{}, 0, err
+	}
+
+	target := new(big.Int).Sub(latest.Number, big.NewInt(number))
+	if target.Sign() < 0 {
+		target.SetInt64(0)
+	}
+
+	header, err := client.HeaderByNumber(ctx, target)
+	if err != nil {
+		return common.Hash{}, 0, err
+	}
+	return header.Hash(), header.Number.Int64(), nil
+}
+
 func NewBlockchain() (*Blockchain, error) {
 	client, err := dialRPC()
 	if err != nil {
@@ -206,6 +227,42 @@ func (b *Blockchain) Verify(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"otp": req.OTP, "valid": valid})
+}
+
+type cacheResponse struct {
+	Blocks    int     `json:"blocks"`
+	ElapsedMs float64 `json:"elapsed_ms"`
+}
+
+// Cache forces a refresh of the in-memory block cache and reports how long the
+// refresh took (server-side, excluding HTTP overhead). It backs the block
+// caching benchmark but also lets operators trigger a refresh on demand.
+func (b *Blockchain) Cache(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	if err := b.refreshBlockCache(ctx); err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	elapsed := time.Since(start)
+
+	b.mu.RLock()
+	n := len(b.blockCache)
+	b.mu.RUnlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(cacheResponse{
+		Blocks:    n,
+		ElapsedMs: float64(elapsed) / float64(time.Millisecond),
+	})
 }
 
 func blockMAC(blockHash common.Hash, secret string) []byte {

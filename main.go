@@ -3,9 +3,12 @@ package main
 import (
 	"log"
 	"net/http"
+	"os"
 
 	"andy-shi88/botp/services"
 )
+
+const listenEnvVar = "LISTEN_ADDR"
 
 func main() {
 	bc, err := services.NewBlockchain()
@@ -17,7 +20,13 @@ func main() {
 
 	http.HandleFunc("/verify", bc.Verify)
 	http.HandleFunc("/blocks", bc.GetBlocks)
+	http.HandleFunc("/cache", bc.Cache)
 
-	log.Println("server listening on :8080")
-	log.Fatal(http.ListenAndServe(":8080", nil))
+	addr := os.Getenv(listenEnvVar)
+	if addr == "" {
+		addr = ":8080"
+	}
+
+	log.Printf("server listening on %s", addr)
+	log.Fatal(http.ListenAndServe(addr, nil))
 }

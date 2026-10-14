@@ -1,0 +1,17 @@
+FROM golang:1.25-alpine AS builder
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/benchmark-otp ./cmd/benchmark-otp
+
+FROM alpine:3.20
+
+RUN apk add --no-cache ca-certificates && mkdir -p /out
+
+COPY --from=builder /out/benchmark-otp /usr/local/bin/benchmark-otp
+
+ENTRYPOINT ["benchmark-otp"]

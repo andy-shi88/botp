@@ -1,0 +1,22 @@
+FROM golang:1.25-alpine AS builder
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/botp .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/benchmark-cache ./cmd/benchmark-cache
+
+FROM ghcr.io/foundry-rs/foundry:latest
+
+USER root
+
+COPY --from=builder /out/botp /usr/local/bin/botp
+COPY --from=builder /out/benchmark-cache /usr/local/bin/benchmark-cache
+COPY scripts/run-cache-benchmark.sh /usr/local/bin/run-cache-benchmark.sh
+
+RUN chmod +x /usr/local/bin/run-cache-benchmark.sh && mkdir -p /out
+
+ENTRYPOINT ["run-cache-benchmark.sh"]
