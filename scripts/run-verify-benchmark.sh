@@ -34,7 +34,9 @@ echo "==> mining $((MIN_BLOCKS + 3)) blocks"
 cast rpc --rpc-url "http://$ANVIL_HOST:$ANVIL_PORT" anvil_mine "$((MIN_BLOCKS + 3))" >/dev/null
 
 echo "==> starting server"
-ETH_RPC_URL="http://$ANVIL_HOST:$ANVIL_PORT" botp &
+# Legacy benchmark: the same codes are re-sent, so the replay check (added
+# for R1/R2) is switched off to keep the original measurement.
+REPLAY_CHECK=0 ETH_RPC_URL="http://$ANVIL_HOST:$ANVIL_PORT" botp &
 SERVER_PID=$!
 
 echo "==> running verify benchmark"

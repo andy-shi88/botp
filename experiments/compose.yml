@@ -1,0 +1,192 @@
+# Testbed for the R1–R9 experiments (to-run.md). Driven by experiments/*.sh;
+# variables come from experiments/lib.sh.
+#
+# Profiles:
+#   anvil  anvil + auth server (wbotp-server)                  R1 R2 R3 R7 R8
+#   redis  Redis backend for the consumed-state (STATE_BACKEND=redis)
+#   light  Helios behind two rpcproxy instances + two servers  R2 R4 R5 R6
+#          (wbotp-server-light w=7, wbotp-server-botp w=1)
+#   tools  wbotp-bench (experiment client, sampler)
+#
+# Network layout: Helios and the light servers sit on the `internal` network
+# only, so their sole way out is through exec-proxy / cons-proxy. That is what
+# lets R2 see every upstream call and R5 cut one dependency at a time.
+name: wbotp
+
+x-exp: &exp
+  image: wbotp-exp:latest
+  build:
+    context: ..
+    dockerfile: Dockerfile.experiments
+    args:
+      COMMIT: ${COMMIT:-dev}
+
+x-server-env: &server-env
+  ADMIN_API: "1"
+  MASTER_SECRET: ${MASTER_SECRET:-supersecret}
+  CACHE_MAX_AGE: ${CACHE_MAX_AGE:-36s}
+  CACHE_POLL_INTERVAL: ${CACHE_POLL_INTERVAL:-10s}
+  STATE_BACKEND: ${STATE_BACKEND:-memory}
+  REDIS_ADDR: wbotp-redis:6379
+
+x-server-health: &server-health
+  test: ["CMD", "wbotp-bench", "health", "127.0.0.1:8080"]
+  interval: 5s
+  timeout: 5s
+  retries: 120
+  start_period: 5s
+
+networks:
+  internal:
+    internal: true
+  egress: {}
+
+volumes:
+  helios-data:
+    name: wbotp-helios-${CHAIN:-mainnet}
+
+services:
+  anvil:
+    image: ${FOUNDRY_IMAGE:-ghcr.io/foundry-rs/foundry:latest}
+    container_name: wbotp-anvil
+    profiles: [anvil]
+    entrypoint: ["anvil", "--host", "0.0.0.0", "--port", "8545"]
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "cast", "block-number", "--rpc-url", "http://127.0.0.1:8545"]
+      interval: 2s
+      retries: 30
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: wbotp-redis
+    profiles: [redis]
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    networks: [internal]
+    cpus: 1.0
+    mem_limit: 256m
+
+  server:
+    <<: *exp
+    container_name: wbotp-server
+    profiles: [anvil]
+    command: ["botp"]
+    restart: on-failure
+    environment:
+      <<: *server-env
+      ETH_RPC_URL: http://wbotp-anvil:8545
+      WINDOW: ${WINDOW:-7}
+      TLS_CERT: ${TLS_CERT:-}
+      TLS_KEY: ${TLS_KEY:-}
+    volumes:
+      - ${RESULTS_DIR:-../results}/_tls:/tls:ro
+    ports:
+      - "${SERVER_PORT:-8080}:8080"
+    # egress only so the port can be published for an external load generator.
+    networks: [internal, egress]
+    depends_on:
+      anvil:
+        condition: service_healthy
+    healthcheck: *server-health
+    cpus: ${SERVER_CPUS:-1.0}
+    mem_limit: 512m
+
+  exec-proxy:
+    <<: *exp
+    container_name: wbotp-exec-proxy
+    profiles: [light]
+    command: ["rpcproxy"]
+    restart: unless-stopped
+    environment:
+      UPSTREAM: ${EXEC_UPSTREAM}
+      NAME: exec
+      LOG: /logs/exec.csv
+    volumes:
+      - ${PROXY_LOG_DIR:-../results/_proxylogs}:/logs
+    networks: [internal, egress]
+
+  cons-proxy:
+    <<: *exp
+    container_name: wbotp-cons-proxy
+    profiles: [light]
+    command: ["rpcproxy"]
+    restart: unless-stopped
+    environment:
+      UPSTREAM: ${CONS_UPSTREAM}
+      NAME: cons
+      LOG: /logs/cons.csv
+    volumes:
+      - ${PROXY_LOG_DIR:-../results/_proxylogs}:/logs
+    networks: [internal, egress]
+
+  helios:
+    build:
+      context: ..
+      dockerfile: Dockerfile.light-node
+    image: botp-light-node:latest
+    container_name: wbotp-helios
+    profiles: [light]
+    restart: unless-stopped
+    environment:
+      NETWORK: ${CHAIN:-mainnet}
+      EXECUTION_RPC: http://wbotp-exec-proxy:8080
+      CONSENSUS_RPC: http://wbotp-cons-proxy:8080
+      CHECKPOINT: ${CHECKPOINT:-}
+      RPC_BIND: 0.0.0.0
+      RPC_PORT: "8545"
+      LOAD_EXTERNAL_FALLBACK: "0"
+    volumes:
+      - helios-data:/data
+    networks: [internal]
+    depends_on: [exec-proxy, cons-proxy]
+    cpus: 1.0
+    mem_limit: 512m
+
+  server-light:
+    <<: *exp
+    container_name: wbotp-server-light
+    profiles: [light]
+    command: ["botp"]
+    restart: on-failure
+    environment:
+      <<: *server-env
+      ETH_RPC_URL: http://wbotp-helios:8545
+      WINDOW: "7"
+    networks: [internal]
+    depends_on:
+      helios:
+        condition: service_healthy
+    healthcheck: *server-health
+    cpus: 1.0
+    mem_limit: 512m
+
+  # bOTP configuration (w=1) for R4; same node, same code path.
+  server-botp:
+    <<: *exp
+    container_name: wbotp-server-botp
+    profiles: [light]
+    command: ["botp"]
+    restart: on-failure
+    environment:
+      <<: *server-env
+      ETH_RPC_URL: http://wbotp-helios:8545
+      WINDOW: "1"
+    networks: [internal]
+    depends_on:
+      helios:
+        condition: service_healthy
+    healthcheck: *server-health
+    cpus: 1.0
+    mem_limit: 512m
+
+  bench:
+    <<: *exp
+    profiles: [tools]
+    entrypoint: ["wbotp-bench"]
+    networks: [internal, egress]
+    volumes:
+      - ${RESULTS_DIR:-../results}:/results
+      - ${PROXY_LOG_DIR:-../results/_proxylogs}:/proxylogs:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    cpus: ${BENCH_CPUS:-1.0}
+    mem_limit: ${BENCH_MEM:-512m}

@@ -21,7 +21,7 @@ import (
 // actual send). Every request uses a fresh account so the consumed-state never
 // rejects legitimate load. Stages step up the rate until p95 exceeds the limit
 // fixed before the test.
-var r8Extra = []string{"target_rps", "stage", "service_ms", "handler_ms", "account_id"}
+var r8Extra = []string{"target_rps", "stage", "service_ms", "handler_ms", "send_lag_ms", "account_id"}
 
 var stageCols = []string{"run_id", "stage", "target_rps", "start", "end", "sent", "completed", "achieved_rps",
 	"p50_ms", "p95_ms", "p99_ms", "error_pct", "accept_pct", "dropped"}
@@ -145,46 +145,61 @@ func runR8(ctx context.Context, args []string) error {
 		stopMeter := meter.Start(ctx, cm.runID, fmt.Sprintf("stage %d (%d req/s)", si+1, rate), si+1)
 		start := time.Now()
 		end := start.Add(*stage)
-		tick := time.NewTicker(time.Millisecond)
-		for now := range tick.C {
-			if !now.Before(end) || ctx.Err() != nil {
+		// Request k is due at start + k/rate and is sent as soon as that time
+		// has come, not one interval later: the previous ticker loop only sent
+		// k once floor(elapsed*rate) > k, i.e. at (k+1)/rate, so every latency
+		// carried a spurious 1/rate (10 ms at 100 req/s) plus up to 1 ms of
+		// ticker batching. When the dispatcher falls behind (high rates), it
+		// sends without sleeping, and the lag stays in latency_ms as intended
+		// for an open-loop test.
+		interval := time.Second / time.Duration(rate)
+		for ; ; sent++ {
+			k := sent
+			scheduled := start.Add(time.Duration(k) * interval)
+			if !scheduled.Before(end) || ctx.Err() != nil {
 				break
 			}
-			due := int(now.Sub(start).Seconds() * float64(rate))
-			for ; sent < due; sent++ {
-				k := sent
-				scheduled := start.Add(time.Duration(float64(k) / float64(rate) * float64(time.Second)))
-				if inflight.Load() >= int64(*maxInflight) {
-					dropped.Add(1)
-					raw.Write(bench.Row{RunID: cm.runID, Rep: si + 1, Iter: k + 1, Op: "verify", Chain: cm.chain, Node: "server",
-						Outcome: bench.Reject, Reason: "client_overload", TS: scheduled,
-						Extra: map[string]any{"target_rps": rate, "stage": si + 1}})
-					continue
+			if d := time.Until(scheduled); d > 0 {
+				t := time.NewTimer(d)
+				select {
+				case <-t.C:
+				case <-ctx.Done():
+					t.Stop()
 				}
-				pair := <-codes
-				inflight.Add(1)
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					defer inflight.Add(-1)
-					v, verr := srv.Verify(ctx, pair.acct, pair.code)
-					lat := bench.Since(scheduled)
-					row := bench.Row{RunID: cm.runID, Rep: si + 1, Iter: k + 1, Op: "verify", Chain: cm.chain, Node: "server",
-						Outcome: v.Outcome(), Reason: v.Reason, LatencyMs: lat, TS: scheduled,
-						Extra: map[string]any{"target_rps": rate, "stage": si + 1, "service_ms": v.RoundTripMs,
-							"handler_ms": v.HandlerMs, "account_id": pair.acct}}
-					if verr != nil {
-						row.Outcome = bench.Reject
-						row.Reason, _ = bench.ErrReason(verr)
-					}
-					raw.Write(row)
-					mu.Lock()
-					samples = append(samples, sample{lat, verr == nil, v.Valid})
-					mu.Unlock()
-				}()
+				if ctx.Err() != nil {
+					break
+				}
 			}
+			if inflight.Load() >= int64(*maxInflight) {
+				dropped.Add(1)
+				raw.Write(bench.Row{RunID: cm.runID, Rep: si + 1, Iter: k + 1, Op: "verify", Chain: cm.chain, Node: "server",
+					Outcome: bench.Reject, Reason: "client_overload", TS: scheduled,
+					Extra: map[string]any{"target_rps": rate, "stage": si + 1}})
+				continue
+			}
+			pair := <-codes
+			inflight.Add(1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer inflight.Add(-1)
+				lag := bench.Since(scheduled)
+				v, verr := srv.Verify(ctx, pair.acct, pair.code)
+				lat := bench.Since(scheduled)
+				row := bench.Row{RunID: cm.runID, Rep: si + 1, Iter: k + 1, Op: "verify", Chain: cm.chain, Node: "server",
+					Outcome: v.Outcome(), Reason: v.Reason, LatencyMs: lat, TS: scheduled,
+					Extra: map[string]any{"target_rps": rate, "stage": si + 1, "service_ms": v.RoundTripMs,
+						"handler_ms": v.HandlerMs, "send_lag_ms": lag, "account_id": pair.acct}}
+				if verr != nil {
+					row.Outcome = bench.Reject
+					row.Reason, _ = bench.ErrReason(verr)
+				}
+				raw.Write(row)
+				mu.Lock()
+				samples = append(samples, sample{lat, verr == nil, v.Valid})
+				mu.Unlock()
+			}()
 		}
-		tick.Stop()
 		stageEnd := time.Now()
 		stopMeter()
 		waitTimeout(&wg, 30*time.Second)
