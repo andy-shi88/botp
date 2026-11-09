@@ -7,3 +7,5 @@ benchmark
 *.csv
 .DS_Store
 readme.md
+results
+benchmark-out

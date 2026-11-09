@@ -1,0 +1,21 @@
+# One image for the R1–R9 experiments: the auth server (botp), the experiment
+# harness (wbotp-bench) and the logging/blocking RPC proxy (rpcproxy).
+# Anvil and Helios run from their own images (see experiments/compose.yml).
+FROM golang:1.25-alpine AS builder
+
+ARG COMMIT=dev
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${COMMIT}" -o /out/botp . \
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/wbotp-bench ./cmd/wbotp-bench \
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/rpcproxy ./cmd/rpcproxy
+
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates tzdata
+COPY --from=builder /out/ /usr/local/bin/
+ARG COMMIT=dev
+LABEL org.opencontainers.image.revision=${COMMIT}
+CMD ["botp"]

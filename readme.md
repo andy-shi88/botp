@@ -163,10 +163,27 @@ Notes on the upstream endpoints (they matter — most public ones don't work):
   a cold 7-block refresh takes a few seconds (`/cache` reports the exact
   `elapsed_ms`) and gets faster as the light node accumulates recent blocks.
 
+Experiments R1–R9 (paper re-run)
+
+See [experiments/README.md](experiments/README.md): `./experiments/run-all.sh`
+writes `results/R{n}/{env.md,raw.csv,summary.md,notes.md}`. The scripts above
+are the original benchmarks and are kept for reference.
+
 Available Endpoints
 
-POST `/verify` - { otp: "" } for verifying 6-digit OTP
+POST `/verify` - `{ "account": "", "otp": "" }`; returns `valid`, `reason`
+(`no_match`, `replay`, `stale_cache`), `height`, `tip`, `cache_age_ms`,
+`handler_ms`. Without `account` the master secret is used.
 
-GET `/blocks` - for checking current available block hashes cached
+GET `/blocks` - cached blocks as `{ height, hash }`, plus `tip` and `cache_age_ms`
 
-POST `/cache` - force a block-hash cache refresh; returns { blocks, elapsed_ms }
+POST `/cache` - force a block-hash cache refresh; returns `{ blocks, tip, elapsed_ms, attempts, parent_mismatches }`
+
+GET `/status` - version and configuration
+
+GET/POST `/admin/config` - runtime configuration (only with `ADMIN_API=1`)
+
+Server configuration (env): `ETH_RPC_URL`, `WINDOW` (7), `MASTER_SECRET`,
+`CACHE_MAX_AGE` (36s, 0 = off), `CACHE_POLL_INTERVAL` (10s), `REPLAY_CHECK` (1),
+`STATE_BACKEND` (memory|redis), `REDIS_ADDR`, `REFRESH_ATTEMPTS` (3),
+`ADMIN_API`, `VERIFY_LOG`, `TLS_CERT`/`TLS_KEY`, `LISTEN_ADDR`.

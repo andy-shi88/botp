@@ -1,3 +1,4 @@
 *.csv
 benchmark
 benchmark-cache
+results/

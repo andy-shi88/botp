@@ -127,7 +127,17 @@ func readCPUSeconds(pid int) (float64, error) {
 }
 
 type blocksResponse struct {
-	Blocks []common.Hash `json:"blocks"`
+	Blocks []struct {
+		Hash common.Hash `json:"hash"`
+	} `json:"blocks"`
+}
+
+func (b blocksResponse) hashes() []common.Hash {
+	out := make([]common.Hash, len(b.Blocks))
+	for i, e := range b.Blocks {
+		out[i] = e.Hash
+	}
+	return out
 }
 
 type repStats struct {
@@ -151,7 +161,7 @@ func fetchBlocks(client *http.Client, blocksURL string) ([]common.Hash, error) {
 	if err := json.Unmarshal(body, &result); err != nil {
 		return nil, err
 	}
-	return result.Blocks, nil
+	return result.hashes(), nil
 }
 
 // waitForBlocks polls the blocks endpoint until the server has cached at least
