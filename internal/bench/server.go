@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -34,18 +35,22 @@ func NewHTTPClient(timeout time.Duration, maxConns int) *http.Client {
 type Server struct {
 	Base string // e.g. http://wbotp-server:8080
 	HTTP *http.Client
+	// Token is sent as a bearer token to /admin/config (ADMIN_TOKEN on the
+	// server; required for a server reachable from outside the testbed).
+	Token string
 }
 
 func NewServer(base string, client *http.Client) *Server {
 	if client == nil {
 		client = NewHTTPClient(30*time.Second, 256)
 	}
-	return &Server{Base: strings.TrimRight(base, "/"), HTTP: client}
+	return &Server{Base: strings.TrimRight(base, "/"), HTTP: client, Token: os.Getenv("ADMIN_TOKEN")}
 }
 
 type BlockEntry struct {
 	Height uint64      `json:"height"`
 	Hash   common.Hash `json:"hash"`
+	Time   uint64      `json:"time"`
 }
 
 type Blocks struct {
@@ -53,17 +58,26 @@ type Blocks struct {
 	Window     int          `json:"window"`
 	Frozen     bool         `json:"frozen"`
 	CacheAgeMs float64      `json:"cache_age_ms"`
+	TipAgeMs   float64      `json:"tip_age_ms"`
+	Floor      uint64       `json:"floor"`
 	Blocks     []BlockEntry `json:"blocks"`
 }
 
 type VerifyResult struct {
-	Valid      bool    `json:"valid"`
-	Reason     string  `json:"reason"`
-	Height     uint64  `json:"height"`
-	Tip        uint64  `json:"tip"`
-	Window     int     `json:"window"`
-	CacheAgeMs float64 `json:"cache_age_ms"`
-	HandlerMs  float64 `json:"handler_ms"`
+	Scheme       string  `json:"scheme"`
+	Offset       int64   `json:"offset"`
+	RetryAfterMs int64   `json:"retry_after_ms"`
+	CASRetries   int     `json:"cas_retries"`
+	Valid        bool    `json:"valid"`
+	Reason       string  `json:"reason"`
+	Height       uint64  `json:"height"`
+	Tip          uint64  `json:"tip"`
+	Window       int     `json:"window"`
+	CacheAgeMs   float64 `json:"cache_age_ms"`
+	TipAgeMs     float64 `json:"tip_age_ms"`
+	BlockAgeMs   float64 `json:"block_age_ms"`
+	Floor        uint64  `json:"floor"`
+	HandlerMs    float64 `json:"handler_ms"`
 
 	// Client-side fields.
 	RoundTripMs float64 `json:"-"`
@@ -95,7 +109,26 @@ type RuntimeConfig struct {
 	MaxCacheAgeMs      *int64 `json:"max_cache_age_ms,omitempty"`
 	ReplayCheck        *bool  `json:"replay_check,omitempty"`
 	RefreshStepDelayMs *int64 `json:"refresh_step_delay_ms,omitempty"`
+	MaxBlockAgeMs      *int64 `json:"max_block_age_ms,omitempty"`
+	MaxClockSkewMs     *int64 `json:"max_clock_skew_ms,omitempty"`
+	StartupFloor       *bool  `json:"startup_floor,omitempty"`
+	ClockOffsetMs      *int64 `json:"clock_offset_ms,omitempty"`
+	Limiter            *Limit `json:"limiter,omitempty"`
+	TOTPStepMs         *int64 `json:"totp_step_ms,omitempty"`
+	TOTPWindow         *int   `json:"totp_window,omitempty"`
+	HOTPLookahead      *int   `json:"hotp_lookahead,omitempty"`
 }
+
+// Limit is the server's attempt-limit configuration (services.LimiterConfig).
+// The zero value disables the limiter.
+type Limit struct {
+	LimitAccount int   `json:"limit_account"`
+	LimitClient  int   `json:"limit_client"`
+	PeriodMs     int64 `json:"period_ms"`
+}
+
+// Verify paths per scheme (R13 baselines are served by the same server).
+var verifyPath = map[string]string{"wbotp": "/verify", "totp": "/verify/totp", "hotp": "/verify/hotp"}
 
 func IntP(v int) *int       { return &v }
 func Int64P(v int64) *int64 { return &v }
@@ -107,6 +140,10 @@ func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond)
 func Since(t time.Time) float64 { return ms(time.Since(t)) }
 
 func (s *Server) doJSON(ctx context.Context, method, path string, in, out any) (int, error) {
+	return s.doJSONH(ctx, method, path, nil, in, out)
+}
+
+func (s *Server) doJSONH(ctx context.Context, method, path string, hdr map[string]string, in, out any) (int, error) {
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -121,6 +158,12 @@ func (s *Server) doJSON(ctx context.Context, method, path string, in, out any) (
 	}
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if s.Token != "" && strings.HasPrefix(path, "/admin/") {
+		req.Header.Set("Authorization", "Bearer "+s.Token)
+	}
+	for k, v := range hdr {
+		req.Header.Set(k, v)
 	}
 	resp, err := s.HTTP.Do(req)
 	if err != nil {
@@ -142,14 +185,39 @@ func (s *Server) doJSON(ctx context.Context, method, path string, in, out any) (
 	return resp.StatusCode, nil
 }
 
-// Verify posts a code and measures the client round trip.
+// Verify posts a WB-OTP code and measures the client round trip.
 func (s *Server) Verify(ctx context.Context, account, otp string) (VerifyResult, error) {
+	return s.VerifyAs(ctx, "wbotp", account, otp, "")
+}
+
+// VerifyAs posts a code for scheme (wbotp, totp, hotp). A non-empty client is
+// sent as X-Client-ID, the client identity of the attempt limiter when the
+// server trusts that header (TRUST_CLIENT_HEADER=1, testbed only).
+func (s *Server) VerifyAs(ctx context.Context, scheme, account, otp, client string) (VerifyResult, error) {
+	path, ok := verifyPath[scheme]
+	if !ok {
+		return VerifyResult{}, fmt.Errorf("unknown scheme %q", scheme)
+	}
+	var hdr map[string]string
+	if client != "" {
+		hdr = map[string]string{"X-Client-ID": client}
+	}
 	var res VerifyResult
 	res.Sent = time.Now()
-	status, err := s.doJSON(ctx, http.MethodPost, "/verify", map[string]string{"account": account, "otp": otp}, &res)
+	status, err := s.doJSONH(ctx, http.MethodPost, path, hdr, map[string]string{"account": account, "otp": otp}, &res)
 	res.RoundTripMs = Since(res.Sent)
 	res.HTTPStatus = status
 	return res, err
+}
+
+// Ready reports whether GET /ready answers 200.
+func (s *Server) Ready(ctx context.Context) (bool, error) {
+	var out map[string]any
+	status, err := s.doJSON(ctx, http.MethodGet, "/ready", nil, &out)
+	if status == http.StatusServiceUnavailable {
+		return false, nil
+	}
+	return err == nil && status == http.StatusOK, err
 }
 
 func (s *Server) Blocks(ctx context.Context) (Blocks, error) {
@@ -192,4 +260,23 @@ func (s *Server) WaitReady(ctx context.Context, min int, timeout time.Duration) 
 		time.Sleep(500 * time.Millisecond)
 	}
 	return Blocks{}, fmt.Errorf("server %s not ready after %s (want %d cached blocks): %v", s.Base, timeout, min, lastErr)
+}
+
+// WaitPastFloor waits until codes signed c blocks behind the tip lie above the
+// server's startup floor (tip >= floor + c + 1), so a run that starts right
+// after the server does not measure the floor's start-up cost.
+func (s *Server) WaitPastFloor(ctx context.Context, c uint64, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		b, err := s.Blocks(ctx)
+		if err == nil && len(b.Blocks) > 0 && b.Tip >= b.Floor+c+1 {
+			return nil
+		}
+		select {
+		case <-time.After(time.Second):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return fmt.Errorf("server %s: tip did not pass the startup floor + %d within %s", s.Base, c, timeout)
 }

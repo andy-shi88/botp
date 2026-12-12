@@ -26,6 +26,10 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/verify", bc.Verify)
+	// Baselines on the same server, secret, store and limiter (R13).
+	mux.HandleFunc("/verify/totp", bc.VerifyTOTP)
+	mux.HandleFunc("/verify/hotp", bc.VerifyHOTP)
+	mux.HandleFunc("/ready", bc.Ready)
 	mux.HandleFunc("/blocks", bc.GetBlocks)
 	mux.HandleFunc("/cache", bc.Cache)
 	mux.HandleFunc("/status", bc.Status)

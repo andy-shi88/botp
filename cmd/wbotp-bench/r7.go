@@ -23,6 +23,11 @@ import (
 // detect the mix and retry, and the final cache must match the canonical chain.
 // A depth-1 reorg that happens after the tip was fetched replaces only the tip,
 // so its parent link is intact: the check cannot see it (expected limitation).
+//
+// reorg_after_accept: one account accepts a code at height ℓ on the old fork,
+// the chain is reorganized over ℓ, one block is mined and the cache refreshed.
+// The same account then submits the new fork's code at ℓ (expected: replay,
+// because the height is consumed) and at ℓ+1 (expected: accept).
 var r7Extra = []string{"depth", "timing", "fork", "parent_check", "block_height", "hash_changed", "cache_consistent", "account_id"}
 
 func runR7(ctx context.Context, args []string) error {
@@ -50,11 +55,11 @@ func runR7(ctx context.Context, args []string) error {
 	}
 	_ = anvil.SetIntervalMining(ctx, 0)
 	if _, err := srv.SetConfig(ctx, bench.RuntimeConfig{Window: bench.IntP(7), Frozen: bench.BoolP(true),
-		MaxCacheAgeMs: bench.Int64P(0), ReplayCheck: bench.BoolP(true), RefreshStepDelayMs: bench.Int64P(0)}); err != nil {
+		MaxCacheAgeMs: bench.Int64P(0), MaxBlockAgeMs: bench.Int64P(0), ReplayCheck: bench.BoolP(true), RefreshStepDelayMs: bench.Int64P(0)}); err != nil {
 		return fmt.Errorf("server admin API (ADMIN_API=1?): %w", err)
 	}
 	defer srv.SetConfig(context.Background(), bench.RuntimeConfig{Frozen: bench.BoolP(false),
-		MaxCacheAgeMs: bench.Int64P(36000), RefreshStepDelayMs: bench.Int64P(0)})
+		MaxCacheAgeMs: bench.Int64P(36000), MaxBlockAgeMs: bench.Int64P(120000), RefreshStepDelayMs: bench.Int64P(0)})
 
 	raw, err := bench.OpenRaw(cm.path("raw.csv"), r7Extra)
 	if err != nil {
@@ -108,6 +113,55 @@ func runR7(ctx context.Context, args []string) error {
 			}
 			submit(t, d, "after_refresh", "old", l, oldHash, changed, pc)
 			submit(t, d, "after_refresh", "new", l, newHash, changed, pc)
+		}
+
+		logf("depth %d: reorg_after_accept x%d", d, *trials)
+		for t := 1; t <= *trials && ctx.Err() == nil; t++ {
+			if err := anvil.Mine(ctx, 10); err != nil {
+				return err
+			}
+			res, err := srv.Refresh(ctx)
+			if err != nil {
+				return err
+			}
+			T := int(res.Tip)
+			l := uint64(T - min(*c, d-1))
+			oldHash, err := anvil.HashAt(ctx, l)
+			if err != nil {
+				return err
+			}
+			acct := bench.NewAccount(cm.master, "r7a")
+			one := func(step, fork string, height uint64, hash [32]byte, changed bool) {
+				v, verr := srv.Verify(ctx, acct.ID, acct.Code(hash))
+				r := bench.Row{RunID: cm.runID, Rep: 1, Iter: t, Op: "reorg_after_accept", Chain: cm.chain, Node: "anvil",
+					Outcome: v.Outcome(), Reason: v.Reason, LatencyMs: v.RoundTripMs, TS: v.Sent,
+					Extra: map[string]any{"depth": d, "timing": step, "fork": fork, "block_height": height,
+						"hash_changed": changed, "account_id": acct.ID}}
+				if verr != nil {
+					r.Outcome, r.Reason = bench.Reject, "error"
+				}
+				raw.Write(r)
+			}
+			one("accept_old", "old", l, oldHash, true)
+			if err := anvil.Reorg(ctx, d); err != nil {
+				return fmt.Errorf("anvil_reorg: %w", err)
+			}
+			if err := anvil.Mine(ctx, 1); err != nil {
+				return err
+			}
+			if _, err := srv.Refresh(ctx); err != nil {
+				return err
+			}
+			newHash, err := anvil.HashAt(ctx, l)
+			if err != nil {
+				return err
+			}
+			nextHash, err := anvil.HashAt(ctx, l+1)
+			if err != nil {
+				return err
+			}
+			one("new_same_height", "new", l, newHash, oldHash != newHash)
+			one("new_next_height", "new", l+1, nextHash, true)
 		}
 
 		logf("depth %d: mixed_refresh x%d (step delay %d ms)", d, *trials, *stepDelay)
@@ -235,10 +289,31 @@ func summarizeR7(dir string) error {
 	}
 	unchanged := len(bench.Filter(rs, func(r bench.Record) bool { return r["op"] == "reorg_verify" && r["hash_changed"] == "0" }))
 
+	aa := bench.NewTable("Kedalaman", "Accept fork lama di ℓ", "Fork baru di ℓ (akun sama)", "Fork baru di ℓ+1 (akun sama)", "Harapan")
+	for _, d := range depths {
+		sel := func(step string) []bench.Record {
+			return bench.Filter(rs, func(r bench.Record) bool {
+				return r["op"] == "reorg_after_accept" && r.I("depth") == d && r["timing"] == step
+			})
+		}
+		a, same, next := sel("accept_old"), sel("new_same_height"), sel("new_next_height")
+		if len(a) == 0 {
+			continue
+		}
+		if bench.CountAccept(a) != len(a) || bench.CountAccept(same) != 0 || bench.CountAccept(next) != len(next) {
+			allOK = false
+			notes = append(notes, fmt.Sprintf("reorg_after_accept kedalaman %d", d))
+		}
+		aa.Add(fmt.Sprint(d), cell(a), cell(same), cell(next), "accept; replay; accept")
+	}
+
 	var rep bench.Report
 	rep.Header(header(dir, "R7 — Uji reorg", rs, "7", "3", verdict(allOK, strings.Join(notes, "; "))))
 	rep.P("Blok ℓ dipilih di dalam rentang reorg: ℓ = T − min(c, kedalaman − 1). Akun baru per kiriman. Kolom parent-hash: refresh yang dilambatkan lalu di-reorg di tengah jalan; \"ya x/y\" = ketidakcocokan terdeteksi lalu di-retry.")
 	rep.Table(t)
+	rep.H2("Reorg sesudah accept pada akun yang sama")
+	rep.P("Akun yang sama menerima kode fork lama di ℓ, lalu chain di-reorg melewati ℓ, satu blok ditambang, dan cache di-refresh.")
+	rep.Table(aa)
 	rep.P("Catatan: reorg kedalaman 1 yang terjadi setelah tip diambil hanya mengganti tip, sehingga rantai parent tetap utuh dan cek parent-hash tidak bisa mendeteksinya. Kolom \"cache konsisten\" menunjukkan apakah cache akhirnya sama dengan chain kanonik.")
 	if unchanged > 0 {
 		rep.P("**Peringatan:** %d kiriman memakai blok yang hash-nya tidak berubah setelah reorg (anvil_reorg tanpa transaksi pengganti); baris ini tidak menguji reorg.", unchanged)

@@ -12,6 +12,7 @@ restore() {
 }
 trap restore EXIT
 prepare_dir R5
+limiter_on
 up_light
 write_env "http://wbotp-server-light:8080" "helios=http://wbotp-helios:8545" -set "c=3"
 bench r5 -dir "$CDIR" -run-id "$RUN_ID" -chain "$CHAIN" "$@"

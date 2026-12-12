@@ -69,10 +69,10 @@ func runR8(ctx context.Context, args []string) error {
 		}
 	}
 	if *admin {
-		if _, err := srv.SetConfig(ctx, bench.RuntimeConfig{Frozen: bench.BoolP(true), MaxCacheAgeMs: bench.Int64P(0), ReplayCheck: bench.BoolP(true)}); err != nil {
+		if _, err := srv.SetConfig(ctx, bench.RuntimeConfig{Frozen: bench.BoolP(true), MaxCacheAgeMs: bench.Int64P(0), MaxBlockAgeMs: bench.Int64P(0), ReplayCheck: bench.BoolP(true)}); err != nil {
 			return fmt.Errorf("server admin API (ADMIN_API=1?): %w", err)
 		}
-		defer srv.SetConfig(context.Background(), bench.RuntimeConfig{Frozen: bench.BoolP(false), MaxCacheAgeMs: bench.Int64P(36000)})
+		defer srv.SetConfig(context.Background(), bench.RuntimeConfig{Frozen: bench.BoolP(false), MaxCacheAgeMs: bench.Int64P(36000), MaxBlockAgeMs: bench.Int64P(120000)})
 	}
 	blocks, err := srv.WaitReady(ctx, 1, time.Minute)
 	if err != nil {

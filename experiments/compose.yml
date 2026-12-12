@@ -28,6 +28,23 @@ x-server-env: &server-env
   CACHE_POLL_INTERVAL: ${CACHE_POLL_INTERVAL:-10s}
   STATE_BACKEND: ${STATE_BACKEND:-memory}
   REDIS_ADDR: wbotp-redis:6379
+  MAX_BLOCK_AGE: ${MAX_BLOCK_AGE:-120s}
+  STARTUP_FLOOR: ${STARTUP_FLOOR:-1}
+  REFRESH_TIMEOUT: ${REFRESH_TIMEOUT:-8s}
+  # Attempt limit (q_v). Off by default in the testbed so R1–R11 reproduce the
+  # recorded runs (R1 sends many replays per account on purpose); r4/r5/r6.sh
+  # turn on the production values (10 per account, 5 per client, 15 min), and
+  # R12/R13 set it through the admin API. The server binary defaults to on.
+  ATTEMPT_LIMIT_ACCOUNT: ${ATTEMPT_LIMIT_ACCOUNT:-0}
+  ATTEMPT_LIMIT_CLIENT: ${ATTEMPT_LIMIT_CLIENT:-0}
+  ATTEMPT_PERIOD: ${ATTEMPT_PERIOD:-15m}
+  # All bench traffic comes from one container, so the experiments name their
+  # clients with X-Client-ID. Never set this on a server exposed to users.
+  TRUST_CLIENT_HEADER: ${TRUST_CLIENT_HEADER:-1}
+  READY_OFFSET: ${READY_OFFSET:-3}
+  # Bearer token for /admin/config; required for a server reachable from
+  # outside this host (experiments/remote).
+  ADMIN_TOKEN: ${ADMIN_TOKEN:-}
 
 x-server-health: &server-health
   test: ["CMD", "wbotp-bench", "health", "127.0.0.1:8080"]
@@ -42,6 +59,8 @@ networks:
   egress: {}
 
 volumes:
+  redis-data:
+    name: wbotp-redis-data
   helios-data:
     name: wbotp-helios-${CHAIN:-mainnet}
 
@@ -61,7 +80,11 @@ services:
     image: redis:7.4-alpine
     container_name: wbotp-redis
     profiles: [redis]
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    # Durable by default: every write is fsynced to the AOF before Redis
+    # answers. REDIS_APPENDONLY=no restores the old in-memory-only setting.
+    command: ["redis-server", "--save", "", "--appendonly", "${REDIS_APPENDONLY:-yes}", "--appendfsync", "always", "--dir", "/data"]
+    volumes:
+      - redis-data:/data
     networks: [internal]
     cpus: 1.0
     mem_limit: 256m
@@ -76,6 +99,9 @@ services:
       <<: *server-env
       ETH_RPC_URL: http://wbotp-anvil:8545
       WINDOW: ${WINDOW:-7}
+      # anvil_mine produces bursts of blocks whose timestamps run ahead of the
+      # wall clock, so the future-timestamp check is off on anvil by default.
+      MAX_CLOCK_SKEW: ${ANVIL_MAX_CLOCK_SKEW:-0}
       TLS_CERT: ${TLS_CERT:-}
       TLS_KEY: ${TLS_KEY:-}
     volumes:
@@ -84,6 +110,26 @@ services:
       - "${SERVER_PORT:-8080}:8080"
     # egress only so the port can be published for an external load generator.
     networks: [internal, egress]
+    depends_on:
+      anvil:
+        condition: service_healthy
+    healthcheck: *server-health
+    cpus: ${SERVER_CPUS:-1.0}
+    mem_limit: 512m
+
+  # Second replica on the same anvil and the same Redis (R11, STATE_BACKEND=redis).
+  server2:
+    <<: *exp
+    container_name: wbotp-server2
+    profiles: [replica]
+    command: ["botp"]
+    restart: on-failure
+    environment:
+      <<: *server-env
+      ETH_RPC_URL: http://wbotp-anvil:8545
+      WINDOW: ${WINDOW:-7}
+      MAX_CLOCK_SKEW: ${ANVIL_MAX_CLOCK_SKEW:-0}
+    networks: [internal]
     depends_on:
       anvil:
         condition: service_healthy
@@ -101,6 +147,10 @@ services:
       UPSTREAM: ${EXEC_UPSTREAM}
       NAME: exec
       LOG: /logs/exec.csv
+      # UPSTREAM may list several providers (comma-separated); the proxy then
+      # fails over between them (redundant-provider runs).
+      UPSTREAM_TIMEOUT: ${UPSTREAM_TIMEOUT:-5s}
+      FAILOVER_COOLDOWN: ${FAILOVER_COOLDOWN:-30s}
     volumes:
       - ${PROXY_LOG_DIR:-../results/_proxylogs}:/logs
     networks: [internal, egress]
@@ -115,6 +165,10 @@ services:
       UPSTREAM: ${CONS_UPSTREAM}
       NAME: cons
       LOG: /logs/cons.csv
+      # UPSTREAM may list several providers (comma-separated); the proxy then
+      # fails over between them (redundant-provider runs).
+      UPSTREAM_TIMEOUT: ${UPSTREAM_TIMEOUT:-5s}
+      FAILOVER_COOLDOWN: ${FAILOVER_COOLDOWN:-30s}
     volumes:
       - ${PROXY_LOG_DIR:-../results/_proxylogs}:/logs
     networks: [internal, egress]
@@ -171,6 +225,9 @@ services:
       <<: *server-env
       ETH_RPC_URL: http://wbotp-helios:8545
       WINDOW: "1"
+      # Shared-source bOTP run (R4 -nodes helios): poll the node every second
+      # so the server is not held back by the 10-s cache period.
+      CACHE_POLL_INTERVAL: ${BOTP_POLL_INTERVAL:-10s}
     networks: [internal]
     depends_on:
       helios:

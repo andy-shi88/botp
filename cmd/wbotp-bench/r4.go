@@ -22,7 +22,7 @@ import (
 // Each trial: client fetches its tip from a public node, signs tip−c, waits the
 // input delay, then submits. Trials of both schemes are interleaved randomly.
 var r4Extra = []string{"scheme", "input_delay_s", "tip_client", "tip_server", "delta", "client_node", "parallelism",
-	"block_used", "gen_ms", "verify_ms", "total_ms", "gen_failures", "account_id"}
+	"block_used", "gen_ms", "verify_ms", "total_ms", "gen_failures", "account_id", "block_age_ms", "tip_age_ms"}
 
 type r4Job struct {
 	idx    int
@@ -73,6 +73,9 @@ func runR4(ctx context.Context, args []string) error {
 			return fmt.Errorf("unknown scheme %q", s)
 		}
 		if _, err := servers[s].WaitReady(ctx, 1, 15*time.Minute); err != nil {
+			return err
+		}
+		if err := servers[s].WaitPastFloor(ctx, cs[s], 5*time.Minute); err != nil {
 			return err
 		}
 		for _, d := range ds {
@@ -165,6 +168,8 @@ func r4Trial(ctx context.Context, cm *common, job r4Job, srv *bench.Server, c ui
 	extra["tip_server"] = v.Tip
 	extra["delta"] = int64(g.TipBlock) - int64(v.Tip)
 	extra["verify_ms"] = v.RoundTripMs
+	extra["block_age_ms"] = v.BlockAgeMs
+	extra["tip_age_ms"] = v.TipAgeMs
 	row.LatencyMs = g.GenMs + v.RoundTripMs
 	extra["total_ms"] = bench.Since(g.Done.Add(-time.Duration(g.GenMs * float64(time.Millisecond))))
 	raw.Write(row)

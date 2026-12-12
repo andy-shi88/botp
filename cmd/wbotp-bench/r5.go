@@ -21,6 +21,10 @@ import (
 //	exec       proxy drops all execution-RPC traffic
 //	consensus  proxy drops all consensus-RPC traffic
 //	internet   both proxies drop (server host offline)
+//	exec0      only the first execution upstream drops (redundant-provider runs,
+//	exec1      EXEC_UPSTREAM=a,b); likewise the second one
+//	cons0      only the first consensus upstream drops (CONS_UPSTREAM=a,b)
+//	cons1      only the second consensus upstream drops
 //
 // A valid login (fresh account, code from a public node) is sent every block
 // interval before, during and after the fault.
@@ -101,6 +105,18 @@ func runR5(ctx context.Context, args []string) error {
 				return err2
 			},
 		},
+	}
+
+	// One upstream of a role (rpcproxy failover, several upstreams per role).
+	for _, role := range []struct{ name, proxy string }{{"exec", *execProxy}, {"cons", *consProxy}} {
+		for i := 0; i < 4; i++ {
+			q := fmt.Sprintf("&upstream=%d", i)
+			base := role.proxy
+			faults[fmt.Sprintf("%s%d", role.name, i)] = [2]func() error{
+				func() error { return proxyCall(base, block+q) },
+				func() error { return proxyCall(base, "/_proxy/unblock?upstream="+q[len("&upstream="):]) },
+			}
+		}
 	}
 
 	raw, err := bench.OpenRaw(cm.path("raw.csv"), r5Extra)
@@ -243,7 +259,9 @@ func summarizeR5(dir string) error {
 		}
 		evTime[e["scenario"]][e["event"]] = e.T("ts")
 	}
-	label := map[string]string{"helios": "Helios mati", "exec": "RPC eksekusi diblokir", "consensus": "RPC konsensus diblokir", "internet": "Internet server putus"}
+	label := map[string]string{"helios": "Helios mati", "exec": "RPC eksekusi diblokir", "consensus": "RPC konsensus diblokir", "internet": "Internet server putus",
+		"exec0": "RPC eksekusi #0 diblokir (failover)", "exec1": "RPC eksekusi #1 diblokir (failover)",
+		"cons0": "RPC konsensus #0 diblokir (failover)", "cons1": "RPC konsensus #1 diblokir (failover)"}
 
 	var order []string
 	seen := map[string]bool{}

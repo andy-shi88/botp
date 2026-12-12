@@ -44,6 +44,9 @@ func runR6(ctx context.Context, args []string) error {
 	if _, err := srv.WaitReady(ctx, 1, 15*time.Minute); err != nil {
 		return err
 	}
+	if err := srv.WaitPastFloor(ctx, *c, 5*time.Minute); err != nil {
+		return err
+	}
 	if _, err := srv.SetConfig(ctx, bench.RuntimeConfig{ReplayCheck: bench.BoolP(false)}); err != nil {
 		return fmt.Errorf("server admin API (ADMIN_API=1?): %w", err)
 	}
