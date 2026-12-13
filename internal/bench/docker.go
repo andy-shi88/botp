@@ -51,6 +51,11 @@ func (d *Docker) Stop(ctx context.Context, name string) error {
 	return d.post(ctx, "/containers/"+name+"/stop?t=5")
 }
 
+// Kill sends SIGKILL (no graceful shutdown), as in a crash.
+func (d *Docker) Kill(ctx context.Context, name string) error {
+	return d.post(ctx, "/containers/"+name+"/kill")
+}
+
 func (d *Docker) Start(ctx context.Context, name string) error {
 	return d.post(ctx, "/containers/"+name+"/start")
 }

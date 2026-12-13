@@ -100,9 +100,14 @@ func runR2(ctx context.Context, args []string) error {
 
 func r2Verify(ctx context.Context, cm *common, serverURL string, c uint64, iterations, warmup, reps int, cooldown time.Duration, phases *bench.Phases, meter *bench.CPUMeter) error {
 	srv := bench.NewServer(serverURL, bench.NewHTTPClient(30*time.Second, 8))
-	if _, err := srv.SetConfig(ctx, bench.RuntimeConfig{ReplayCheck: bench.BoolP(true), Frozen: bench.BoolP(false)}); err != nil {
+	// anvil does not mine during the measurement, so the chain view stops
+	// advancing; the block-age bound (which would then refuse it after L_max)
+	// is switched off for this benchmark, as for the frozen-cache experiments.
+	if _, err := srv.SetConfig(ctx, bench.RuntimeConfig{ReplayCheck: bench.BoolP(true), Frozen: bench.BoolP(false),
+		MaxBlockAgeMs: bench.Int64P(0)}); err != nil {
 		return fmt.Errorf("server admin API (ADMIN_API=1?): %w", err)
 	}
+	defer srv.SetConfig(context.Background(), bench.RuntimeConfig{MaxBlockAgeMs: bench.Int64P(120000)})
 	raw, err := bench.OpenRaw(cm.path("raw.csv"), r2Extra)
 	if err != nil {
 		return err

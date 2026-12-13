@@ -1,0 +1,36 @@
+# Override for a second-site deployment (review 7, M4): the Helios stack and
+# both servers run on a remote VM, and the R4 client runs elsewhere (e.g. the
+# laptop). Use with experiments/compose.yml:
+#
+#   docker compose -f experiments/compose.yml -f experiments/remote/compose.remote.yml --profile light up -d
+#
+# The servers are published over TLS on WBOTP_PORT (w=7) and WBOTP_BOTP_PORT
+# (w=1). The admin API is off and the client header is not trusted, because
+# these ports face the internet; restrict them to the client's address in the
+# VM firewall. Giving the servers the egress network means their traffic no
+# longer has to pass the rpcproxies; R4 does not depend on that, R5 does, so
+# run R5 with the plain compose file.
+services:
+  server-light:
+    environment:
+      TLS_CERT: /tls/cert.pem
+      TLS_KEY: /tls/key.pem
+      ADMIN_API: "0"
+      TRUST_CLIENT_HEADER: "0"
+    volumes:
+      - ${RESULTS_DIR:-../results}/_tls:/tls:ro
+    ports:
+      - "${WBOTP_PORT:-8443}:8080"
+    networks: [internal, egress]
+
+  server-botp:
+    environment:
+      TLS_CERT: /tls/cert.pem
+      TLS_KEY: /tls/key.pem
+      ADMIN_API: "0"
+      TRUST_CLIENT_HEADER: "0"
+    volumes:
+      - ${RESULTS_DIR:-../results}/_tls:/tls:ro
+    ports:
+      - "${WBOTP_BOTP_PORT:-8444}:8080"
+    networks: [internal, egress]

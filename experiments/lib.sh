@@ -10,7 +10,11 @@
 #   FRESH=1                   archive an existing results/R{n} before running (0 = append)
 #   KEEP_UP=1                 leave the containers running afterwards
 #   CHECKPOINT=0x...          Helios weak-subjectivity checkpoint (auto-resolved if empty)
-#   EXEC_UPSTREAM / CONS_UPSTREAM   override the Helios upstream RPCs
+#   CHECKPOINT_CROSSCHECK=1   require every other source to report the resolved
+#                             checkpoint root as a canonical block (default 1)
+#   EXEC_UPSTREAM / CONS_UPSTREAM   override the Helios upstream RPCs; a
+#                             comma-separated list gives the rpcproxy several
+#                             providers to fail over between (redundant runs)
 #   FOUNDRY_IMAGE             anvil image (default ghcr.io/foundry-rs/foundry:latest)
 set -euo pipefail
 
@@ -70,26 +74,100 @@ up_anvil() {
 
 # Helios needs a recent finalized checkpoint. The entrypoint asks the consensus
 # upstream (through the proxy); if that fails it falls back to a built-in one
-# that is usually stale. So resolve it here first, from the consensus upstream
-# or a checkpoint-sync provider.
+# that is usually stale. So resolve it here first, from the first consensus
+# upstream or a checkpoint-sync provider, and (CHECKPOINT_CROSSCHECK=1)
+# require every other source to know the root as a canonical block, so a
+# single provider cannot place Helios on a chain of its choice.
+checkpoint_sources() {
+  local s
+  for s in ${CONS_UPSTREAM//,/ }; do echo "$s"; done
+  if [ "$CHAIN" = "mainnet" ]; then
+    for s in ${CHECKPOINT_SOURCES:-https://sync-mainnet.beaconcha.in https://mainnet-checkpoint-sync.attestant.io}; do echo "$s"; done
+  fi
+}
+
+# crosscheck_checkpoint <root> <epoch> <source it came from>: asks every other
+# source whether it knows <root> as a canonical block (/eth/v1/beacon/headers);
+# a source without that endpoint is compared on its finalized checkpoint
+# (same epoch must give the same root). Fails only on a disagreement; sets
+# CHECKPOINT_CHECK for env.md.
+crosscheck_checkpoint() {
+  local root="$1" epoch="$2" from="$3" src agree=0 disagree=0 unknown=0 out fc fe fr
+  for src in $(checkpoint_sources); do
+    [ "$src" = "$from" ] && continue
+    out=$(curl -fsS -m 20 "$src/eth/v1/beacon/headers/$root" 2>/dev/null | tr -d ' \n' || true)
+    if echo "$out" | grep -q '"canonical":true'; then
+      agree=$((agree + 1)); continue
+    fi
+    if echo "$out" | grep -q '"canonical":false'; then
+      disagree=$((disagree + 1))
+      echo "warning: $src reports checkpoint $root as NOT canonical" >&2
+      continue
+    fi
+    fc=$(curl -fsS -m 20 "$src/eth/v1/beacon/states/finalized/finality_checkpoints" 2>/dev/null \
+      | tr -d ' \n' | grep -o '"finalized":{[^}]*}' || true)
+    fe=$(echo "$fc" | grep -o '"epoch":"[0-9]*"' | grep -o '[0-9][0-9]*' || true)
+    fr=$(echo "$fc" | grep -o '0x[0-9a-fA-F]\{64\}' | head -1 || true)
+    if [ -n "$fe" ] && [ "$fe" = "$epoch" ]; then
+      if [ "$fr" = "$root" ]; then
+        agree=$((agree + 1))
+      else
+        disagree=$((disagree + 1))
+        echo "warning: $src has finalized root $fr at epoch $epoch, not $root" >&2
+      fi
+    else
+      unknown=$((unknown + 1)) # unreachable, or finalized a different epoch just now
+    fi
+  done
+  export CHECKPOINT_CHECK="from $from (epoch $epoch); confirmed by $agree other source(s), contradicted by $disagree, unconfirmed $unknown"
+  log "checkpoint cross-check: $CHECKPOINT_CHECK"
+  if [ "$disagree" -gt 0 ]; then
+    echo "error: checkpoint $root contradicted by another source; refusing to start Helios (CHECKPOINT_CROSSCHECK=0 skips the check)" >&2
+    return 1
+  fi
+  if [ "$agree" -lt 1 ]; then
+    echo "warning: checkpoint $root not confirmed by any independent source (recorded in env.md)" >&2
+  fi
+}
+
 resolve_checkpoint() {
-  if [ -n "${CHECKPOINT:-}" ]; then return 0; fi
+  if [ -n "${CHECKPOINT:-}" ]; then
+    export CHECKPOINT_CHECK="${CHECKPOINT_CHECK:-pinned by the operator (CHECKPOINT)}"
+    return 0
+  fi
   local src root
-  for src in "$CONS_UPSTREAM" ${CHECKPOINT_SOURCES:-https://sync-mainnet.beaconcha.in https://mainnet-checkpoint-sync.attestant.io}; do
-    [ "$CHAIN" != "mainnet" ] && [ "$src" != "$CONS_UPSTREAM" ] && continue
-    root=$(curl -fsS -m 20 "$src/eth/v1/beacon/states/finalized/finality_checkpoints" 2>/dev/null \
-      | tr -d ' \n' | grep -o '"finalized":{[^}]*}' | grep -o '0x[0-9a-fA-F]\{64\}' | head -1 || true)
+  for src in $(checkpoint_sources); do
+    local fin epoch
+    fin=$(curl -fsS -m 20 "$src/eth/v1/beacon/states/finalized/finality_checkpoints" 2>/dev/null \
+      | tr -d ' \n' | grep -o '"finalized":{[^}]*}' || true)
+    root=$(echo "$fin" | grep -o '0x[0-9a-fA-F]\{64\}' | head -1 || true)
+    epoch=$(echo "$fin" | grep -o '"epoch":"[0-9]*"' | grep -o '[0-9][0-9]*' || true)
     if [ -n "$root" ]; then
       export CHECKPOINT="$root"
-      log "$CHAIN checkpoint $root (from $src)"
+      log "$CHAIN checkpoint $root epoch ${epoch:-?} (from $src)"
+      if [ "${CHECKPOINT_CROSSCHECK:-1}" = "1" ]; then
+        crosscheck_checkpoint "$root" "${epoch:-?}" "$src" || return 1
+      else
+        export CHECKPOINT_CHECK="from $src; not cross-checked (CHECKPOINT_CROSSCHECK=0)"
+      fi
       return 0
     fi
   done
   echo "warning: could not resolve a $CHAIN checkpoint; Helios falls back to its built-in one (set CHECKPOINT=0x...)" >&2
+  export CHECKPOINT_CHECK="unresolved; Helios built-in checkpoint"
+}
+
+# limiter_on — the production attempt limit for runs that measure the final
+# design end to end (r4, r5, r6); fresh accounts, so it does not change their
+# outcomes. Override with ATTEMPT_LIMIT_ACCOUNT=0 etc.
+limiter_on() {
+  export ATTEMPT_LIMIT_ACCOUNT="${ATTEMPT_LIMIT_ACCOUNT:-10}"
+  export ATTEMPT_LIMIT_CLIENT="${ATTEMPT_LIMIT_CLIENT:-5}"
+  export ATTEMPT_PERIOD="${ATTEMPT_PERIOD:-15m}"
 }
 
 up_light() {
-  resolve_checkpoint
+  resolve_checkpoint || exit 1
   log "starting Helios ($CHAIN) behind rpcproxy + light servers (this can take a few minutes)"
   compose --profile light up -d --wait --wait-timeout 1200
 }
@@ -97,7 +175,7 @@ up_light() {
 down_all() {
   [ "${KEEP_UP:-0}" = "1" ] && return 0
   log "stopping containers"
-  compose --profile anvil --profile redis --profile light --profile tools down --remove-orphans >/dev/null 2>&1 || true
+  compose --profile anvil --profile redis --profile replica --profile light --profile tools down --remove-orphans >/dev/null 2>&1 || true
 }
 
 # prepare_dir R1 — creates results/R1 (archiving an older run unless FRESH=0)
@@ -152,6 +230,8 @@ write_env() {
     -set "Upstream konsensus=$CONS_UPSTREAM" \
     -set "Batas CPU/memori=server 1 CPU/512 MB; Helios 1 CPU/512 MB; bench $BENCH_CPUS CPU/512 MB; anvil tanpa batas" \
     -set "Backend state=$STATE_BACKEND" \
+    -set "Checkpoint Helios=${CHECKPOINT:-built-in} (${CHECKPOINT_CHECK:-n/a})" \
+    -set "Batas percobaan=akun ${ATTEMPT_LIMIT_ACCOUNT:-0}, klien ${ATTEMPT_LIMIT_CLIENT:-0}, periode ${ATTEMPT_PERIOD:-15m} (0 = mati)" \
     "$@"
 }
 

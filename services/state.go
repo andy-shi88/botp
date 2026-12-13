@@ -61,7 +61,11 @@ func (m *MemoryStore) CompareAndSet(_ context.Context, account string, old, new 
 }
 
 // RedisStore keeps the consumed state in Redis; the compare-and-set runs as a
-// Lua script, so it is atomic on the Redis side.
+// Lua script, so it is atomic on the Redis side. With appendonly yes and
+// appendfsync always (the testbed default), Redis writes and fsyncs the AOF
+// before it answers, so an accept is only returned after the new height is on
+// disk. Replicas of the auth server share one Redis primary; asynchronous Redis
+// replication or failover could lose an acknowledged write and is not assumed.
 type RedisStore struct {
 	pool *redisPool
 }
@@ -108,4 +112,11 @@ func (r *RedisStore) CompareAndSet(_ context.Context, account string, old, new u
 		return false, fmt.Errorf("redis EVAL: unexpected %T", v)
 	}
 	return n == 1, nil
+}
+
+// Set overwrites the stored height. Only used by the lifecycle experiment (R11)
+// to emulate restoring an older backup of the store.
+func (r *RedisStore) Set(_ context.Context, account string, v uint64) error {
+	_, err := r.pool.do("SET", redisKey(account), strconv.FormatUint(v, 10))
+	return err
 }

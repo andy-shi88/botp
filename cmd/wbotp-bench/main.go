@@ -37,19 +37,24 @@ type experiment struct {
 }
 
 var experiments = map[string]experiment{
-	"r1": {runR1, summarizeR1, "replay and atomicity (anvil)"},
-	"r2": {runR2, summarizeR2, "verify paths, cache refresh, CPU, Helios traffic"},
-	"r3": {runR3, summarizeR3, "block-offset tolerance sweep (anvil)"},
-	"r4": {runR4, summarizeR4, "end-to-end WB-OTP vs bOTP on a real chain"},
-	"r5": {runR5, summarizeR5, "availability with a dependency down"},
-	"r6": {runR6, summarizeR6, "code lifetime on a real chain"},
-	"r7": {runR7, summarizeR7, "reorg handling (anvil)"},
-	"r8": {runR8, summarizeR8, "open-loop load test"},
-	"r9": {runR9, summarizeR9, "OTP generation per client node"},
+	"r1":  {runR1, summarizeR1, "replay and atomicity (anvil)"},
+	"r2":  {runR2, summarizeR2, "verify paths, cache refresh, CPU, Helios traffic"},
+	"r3":  {runR3, summarizeR3, "block-offset tolerance sweep (anvil)"},
+	"r4":  {runR4, summarizeR4, "end-to-end WB-OTP vs bOTP on a real chain"},
+	"r5":  {runR5, summarizeR5, "availability with a dependency down"},
+	"r6":  {runR6, summarizeR6, "code lifetime on a real chain"},
+	"r7":  {runR7, summarizeR7, "reorg handling (anvil)"},
+	"r8":  {runR8, summarizeR8, "open-loop load test"},
+	"r9":  {runR9, summarizeR9, "OTP generation per client node"},
+	"r10": {runR10, summarizeR10, "freshness with a stalled but responsive chain view; server clock shifts"},
+	"r11": {runR11, summarizeR11, "consumed-state lifecycle: restart, store loss, rollback, replicas"},
+	"r12": {runR12, summarizeR12, "online guessing and the attempt limit; lockout denial of service (anvil)"},
+	"r13": {runR13, summarizeR13, "testbed baseline: TOTP and HOTP under clock skew and desync (anvil)"},
+	"r14": {runR14, summarizeR14, "faults of the client's block source: unavailable, lagging, slow, inconsistent (anvil)"},
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: wbotp-bench <r1..r9|summarize rN|env|sample|gencert> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: wbotp-bench <r1..r14|summarize rN|env|sample|gencert> [flags]")
 	var names []string
 	for k := range experiments {
 		names = append(names, k)

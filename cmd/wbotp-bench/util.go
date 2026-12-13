@@ -230,3 +230,5 @@ func countBy(rs []bench.Record, col string) string {
 	}
 	return strings.Join(parts, ", ")
 }
+
+func bigU(v uint64) *big.Int { return new(big.Int).SetUint64(v) }
